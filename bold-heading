@@ -1,0 +1,386 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Bold → Word Headings (HTML Tool)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    :root { --bg:#0b121b; --fg:#eaf0f6; --muted:#9fb3c8; --card:#101a27; --accent:#5cc8ff; --ok:#34c759; }
+    body { margin:0; font-family:system-ui,Segoe UI,Roboto,Ubuntu,Arial,sans-serif; background:var(--bg); color:var(--fg); }
+    header { padding:16px 20px; border-bottom:1px solid #1f2a3a; }
+    header h1 { margin:0 0 6px; font-size:20px; }
+    header p { margin:0; color:var(--muted); font-size:14px; }
+    .wrap { max-width:1100px; margin:0 auto; padding:18px; }
+    .bar { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin:0 0 10px; }
+    button, select, input[type="number"] {
+      background:var(--card); border:1px solid #213149; color:var(--fg);
+      padding:8px 12px; border-radius:8px; cursor:pointer; font-size:14px;
+    }
+    button.primary { background:var(--accent); color:#041424; border:0; font-weight:600; }
+    button.ok { background:var(--ok); color:#031; border:0; font-weight:600; }
+    button:disabled { opacity:.6; cursor:not-allowed; }
+    .panel { background:var(--card); border:1px solid #1f2a3a; border-radius:12px; padding:12px; }
+    .split { display:grid; grid-template-columns: 1fr 1fr; gap:12px; }
+    .area-label { display:flex; justify-content:space-between; align-items:center; color:var(--muted); font-size:12px; margin:4px 2px 6px; }
+    #editor, #preview {
+      min-height:340px; padding:12px; background:#0f1826; border:1px solid #1f2a3a; border-radius:10px; overflow:auto;
+    }
+    #editor[contenteditable="true"] { outline:none; }
+    #editor:empty::before { content:"Paste content here (Ctrl+V). Bold lines will become headings."; color:#5b708a; }
+    #legend { color:var(--muted); font-size:12px; margin-top:8px; }
+    .tag { font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background:#0a1220; border:1px solid #1f2a3a; padding:2px 6px; border-radius:6px; }
+    small.kb { color:#7ea6d7; }
+    @media (max-width: 960px) { .split { grid-template-columns: 1fr; } }
+  </style>
+
+  <!-- Optional .docx export library (needs internet). Safe to leave; tool works without it. -->
+  <script defer src="https://cdn.jsdelivr.net/npm/docx@8.5.0/build/indexhead>
+<body>
+  <header>
+    <h1>Bold → Word Headings (HTML Tool)</h1>
+    <p>Convert fully-bold paragraphs into real Word headings (H1/H2/H3) and download as Word‑compatible HTML or .docx.</p>
+  </header>
+
+  <div class="wrap">
+    <div class="panel">
+      <div class="bar">
+        <button class="primary" id="btnConvert">Convert (Bold → H1/H2/H3)</button>
+
+        <label>Font size thresholds:
+          <input type="number" id="h1Pt" value="24" min="8" style="width:64px" />pt→H1
+          <input type="number" id="h2Pt" value="18" min="8" style="width:64px" />pt→H2
+          <span style="color:var(--muted)">else H3</span>
+        </label>
+
+        <label>Default level for bold (if no size):
+          <select id="defaultLevel">
+            <option value="1">H1</option>
+            <option value="2" selected>H2</option>
+            <option value="3">H3</option>
+          </select>
+        </label>
+
+        <button id="btnDownloadHtml">Download HTML</button>
+        <button id="btnDownloadDocx" title="Requires network for the docx library">Export .docx</button>
+        <button id="btnClear">Clear</button>
+      </div>
+
+      <div class="split">
+        <div>
+          <div class="area-label">
+            <span>Source (Rich Text) — paste from Word/Outlook/Teams</span>
+            <span class="kb">Tip: <kbd>Ctrl/Cmd</kbd> + <kbd>V</kbd></span>
+          </div>
+          <div id="editor" contenteditable="true"></div>
+          <div id="legend">
+            Detection rules: a paragraph becomes a heading if <strong>all non‑whitespace characters are bold</strong>.
+            Font size is checked via computed/inline style to choose H1/H2/H3.
+          </div>
+        </div>
+
+        <div>
+          <div class="area-label">
+            <span>Preview (Result)</span>
+            <span class="kb"><span class="tag">&lt;h1&gt;, &lt;h2&gt;, &lt;h3&gt;</span> will be recognized by Word</span>
+          </div>
+          <div id="preview"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script>
+(function() {
+  const editor = document.getElementById('editor');
+  const preview = document.getElementById('preview');
+  const btnConvert = document.getElementById('btnConvert');
+  const btnDownloadHtml = document.getElementById('btnDownloadHtml');
+  const btnDownloadDocx = document.getElementById('btnDownloadDocx');
+  const btnClear = document.getElementById('btnClear');
+  const h1Pt = document.getElementById('h1Pt');
+  const h2Pt = document.getElementById('h2Pt');
+  const defaultLevel = document.getElementById('defaultLevel');
+
+  const PUNCT = new Set([..."!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"]);
+
+  function textChars(node) {
+    let s = "";
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT, null);
+    while (walker.nextNode()) s += walker.currentNode.nodeValue || "";
+    return s;
+  }
+
+  function onlyWhitespaceOrPunct(s) {
+    for (const ch of s) {
+      if (!(ch.trim() === "" || PUNCT.has(ch))) return false;
+    }
+    return true;
+  }
+
+  function isNodeBold(node) {
+    // Consider <b>/<strong> wrappers or computed font-weight >= 600
+    let el = (node.nodeType === Node.TEXT_NODE) ? node.parentElement : node;
+    while (el && el !== editor && el.nodeType === Node.ELEMENT_NODE) {
+      const tag = el.tagName ? el.tagName.toLowerCase() : "";
+      if (tag === "b" || tag === "strong") return true;
+      const cs = getComputedStyle(el);
+      const fw = cs.fontWeight;
+      const isBold = (fw === "bold" || parseInt(fw,10) >= 600);
+      if (isBold) return true;
+      el = el.parentElement;
+    }
+    return false;
+  }
+
+  function paragraphEntirelyBold(p) {
+    // True if all non-whitespace, non-punct chars belong to bold runs
+    const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT, null);
+    let sawChar = false;
+    while (walker.nextNode()) {
+      const t = walker.currentNode.nodeValue || "";
+      for (const ch of t) {
+        if (ch.trim() === "" || PUNCT.has(ch)) continue;
+        sawChar = true;
+        if (!isNodeBold(walker.currentNode)) return false;
+      }
+    }
+    return sawChar;
+  }
+
+  function getMaxFontSizePt(p) {
+    // Look for the largest computed font-size among descendants (in pt)
+    let maxPx = 0;
+    const walker = document.createTreeWalker(p, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, null);
+    while (walker.nextNode()) {
+      let el = walker.currentNode.nodeType === Node.TEXT_NODE ? walker.currentNode.parentElement : walker.currentNode;
+      if (!(el instanceof Element)) continue;
+      const cs = getComputedStyle(el);
+      const sizePx = parseFloat(cs.fontSize) || 0;
+      if (sizePx > maxPx) maxPx = sizePx;
+    }
+    // convert px to pt (1pt = 1.3333px @ 96dpi)
+    return maxPx ? (maxPx * 72 / 96) : 0;
+  }
+
+  function chooseLevel(pt, defLevel) {
+    const h1 = parseFloat(h1Pt.value) || 24;
+    const h2 = parseFloat(h2Pt.value) || 18;
+    if (pt >= h1) return 1;
+    if (pt >= h2) return 2;
+    return defLevel;
+  }
+
+  function tidyParagraph(p) {
+    // Normalize Word paste (DIVs, BRs) to <p> blocks
+    if (p.tagName && p.tagName.toLowerCase().match(/^h[1-6]$/)) return p;
+    const np = document.createElement('p');
+    np.innerHTML = p.innerHTML;
+    return np;
+  }
+
+  function stripBoldInside(el) {
+    // For headings, remove inner <b>/<strong> to avoid double-bold
+    const bolds = el.querySelectorAll('b,strong');
+    bolds.forEach(b => {
+      while (b.firstChild) b.parentNode.insertBefore(b.firstChild, b);
+      b.remove();
+    });
+  }
+
+  function convert() {
+    // Build a clean DOM from editor content
+    const container = document.createElement('div');
+    container.innerHTML = editor.innerHTML;
+
+    // Break content into logical paragraphs
+    // Treat block elements as paragraphs; wrap loose text in <p>
+    const blocks = [];
+    const walker = document.createTreeWalker(container, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, null);
+    let currentP = null;
+
+    function pushP() {
+      if (currentP && currentP.textContent.trim().length > 0) {
+        blocks.push(currentP);
+      }
+      currentP = null;
+    }
+
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        const tag = node.tagName.toLowerCase();
+        if (["p","div","h1","h2","h3","h4","h5","h6","li"].includes(tag)) {
+          pushP();
+          blocks.push(node.cloneNode(true));
+          // Skip its subtree since it's cloned
+          walker.currentNode = node;
+        }
+      } else if (node.nodeType === Node.TEXT_NODE) {
+        const text = node.nodeValue || "";
+        if (!currentP) currentP = document.createElement('p');
+        currentP.appendChild(document.createTextNode(text));
+      }
+    }
+    pushP();
+
+    // Now convert fully-bold paragraphs to headings
+    const out = document.createElement('div');
+
+    blocks.forEach(raw => {
+      let p = tidyParagraph(raw);
+
+      // Ignore empty / trivial lines
+      const rawText = textChars(p);
+      if (rawText.trim().length < 3 || onlyWhitespaceOrPunct(rawText)) {
+        out.appendChild(p);
+        return;
+      }
+
+      const isBold = paragraphEntirelyBold(p);
+      if (!isBold) {
+        out.appendChild(p);
+        return;
+      }
+
+      // Decide level
+      const pt = getMaxFontSizePt(p);
+      const defLvl = parseInt(defaultLevel.value, 10);
+      const lvl = chooseLevel(pt, defLvl);
+
+      const h = document.createElement('h' + Math.min(3, Math.max(1, lvl)));
+      h.innerHTML = p.innerHTML;
+      stripBoldInside(h);
+      out.appendChild(h);
+    });
+
+    preview.innerHTML = out.innerHTML;
+  }
+
+  function downloadHtml() {
+    // Build a minimal, Word-friendly HTML
+    const html =
+`<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>Converted Headings</title>
+<style>
+body { font-family: Calibri, Arial, sans-serif; font-size: 11pt; }
+h1 { font-size: 20pt; font-weight: bold; }
+h2 { font-size: 16pt; font-weight: bold; }
+h3 { font-size: 13pt; font-weight: bold; }
+p  { margin: 0 0 8pt; }
+</style>
+</head>
+<body>
+${preview.innerHTML}
+</body>
+</html>`;
+    const blob = new Blob([html], {type: "text/html;charset=utf-8"});
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = "converted_headings.html";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(()=>URL.revokeObjectURL(a.href), 1000);
+  }
+
+  async function downloadDocx() {
+    if (!window.docx || !window.docx.Document) {
+      alert("The .docx exporter library isn't loaded. Please ensure you're online or use the HTML download instead.");
+      return;
+    }
+    const { Document, Packer, Paragraph, TextRun, HeadingLevel } = window.docx;
+
+    function toParagraphsFromHTML(html) {
+      const tmp = document.createElement('div');
+      tmp.innerHTML = html;
+      const nodes = [...tmp.childNodes];
+      const paras = [];
+
+      function paraFromNode(node) {
+        const tag = (node.tagName || "").toLowerCase();
+        let heading = null;
+        if (tag === "h1") heading = HeadingLevel.HEADING_1;
+        else if (tag === "h2") heading = HeadingLevel.HEADING_2;
+        else if (tag === "h3") heading = HeadingLevel.HEADING_3;
+
+        const runs = [];
+        const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, null);
+        while (walker.nextNode()) {
+          const n = walker.currentNode;
+          if (n.nodeType === Node.TEXT_NODE) {
+            const t = n.nodeValue || "";
+            if (t.length) runs.push(new TextRun({ text: t, bold: false }));
+          } else if (n.nodeType === Node.ELEMENT_NODE) {
+            const el = n;
+            if (el.tagName.toLowerCase() === "br") {
+              runs.push(new TextRun({ break: 1 }));
+            }
+          }
+        }
+        const p = new Paragraph({
+          children: runs.length ? runs : [new TextRun("")],
+          heading: heading || undefined
+        });
+        return p;
+      }
+
+      for (const n of nodes) {
+        if (n.nodeType === Node.ELEMENT_NODE || n.nodeType === Node.TEXT_NODE) {
+          // Wrap loose text nodes into a paragraph
+          let el = n;
+          if (n.nodeType === Node.TEXT_NODE) {
+            const p = document.createElement('p');
+            p.textContent = n.nodeValue || "";
+            el = p;
+          }
+          paras.push(paraFromNode(el));
+        }
+      }
+      return paras;
+    }
+
+    const doc = new Document({
+      sections: [{
+        properties: {},
+        children: toParagraphsFromHTML(preview.innerHTML)
+      }]
+    });
+
+    const blob = await Packer.toBlob(doc);
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = "converted_headings.docx";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(()=>URL.revokeObjectURL(a.href), 1000);
+  }
+
+  // Events
+  btnConvert.addEventListener('click', convert);
+  btnDownloadHtml.addEventListener('click', downloadHtml);
+  btnDownloadDocx.addEventListener('click', downloadDocx);
+  btnClear.addEventListener('click', () => { editor.innerHTML = ""; preview.innerHTML = ""; });
+
+  // Live preview on paste/typing (debounced)
+  let t = null;
+  editor.addEventListener('input', () => { clearTimeout(t); t = setTimeout(convert, 250); });
+
+  // Seed with a small example
+  editor.innerHTML = `
+    <p><b>Project Overview</b></p>
+    <p>This section describes the scope and goals.</p>
+    <p><strong style="font-size: 24pt;">Milestones</strong></p>
+    <p>Milestone 1 – Design</p>
+    <p><b style="font-size:18pt">Risks & Assumptions</b></p>
+    <p>Risk 1 – Resource constraints</p>
+  `;
+  convert();
+})();
+</script>
+</body>
+</html>
